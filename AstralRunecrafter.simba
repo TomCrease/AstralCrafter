@@ -1,0 +1,463 @@
+{$I WaspLib/osrs.simba}
+
+function ToString(constref pt: TPoint): String; override;
+begin
+  Result := '[' + ToString(pt.X) + ',' + ToString(pt.Y) + ']';
+end;
+
+type
+  // Define the states for the Astral Runecrafting loop
+  EAstralState = enum(
+    // Startup & Safety
+    LOGIN,
+    HANDLE_ANTIBAN,
+
+    // Banking Phase
+    OPEN_BANK,
+    DEPOSIT_LOOT,        // Deposit runes/excess items
+    WITHDRAW_STAMINA,    // Withdraw potion if energy low
+    DRINK_STAMINA,       // Drink it
+    DEPOSIT_VIAL,        // Clean up inventory after drinking
+    WITHDRAW_ESSENCE,    // Get essence for pouches/inventory
+    FILL_POUCHES,        // Fill pouches loop
+
+    // Repair Phase (Lunar Spellbook)
+    CAST_NPC_CONTACT,    // Cast spell if pouches degraded
+    HANDLE_DARK_MAGE,    // Talk to mage dialogue
+
+    // Travel Phase
+    WALK_TO_ALTAR,
+    WALK_TO_BANK,        // Fallback if teleport fails
+    TELEPORT_MOONCLAN,   // Primary return method
+
+    // Crafting Phase
+    CRAFT_RUNES,         // Click altar
+    EMPTY_POUCHES,       // Empty pouches at altar
+
+    // Termination
+    LEVELED_UP,
+    END_SCRIPT
+  );
+
+  TAstralCrafter = record
+    // Core Items
+    Essence: TRSItem;
+    Rune: TRSItem;
+    StaminaPotion: TRSItem;
+
+    // Objects & Locations
+    BankObject: TRSObject;
+    AltarObject: TRSObject;
+    BankPoint: TPoint;
+    AltarPoint: TPoint;
+
+    // Pouch Management
+    HasSmallPouch, HasMediumPouch, HasLargePouch, HasGiantPouch, HasColossalPouch: Boolean;
+    PouchesFilled: Boolean;
+    PouchHealth: Int32; // Track casts/trips to know when to repair
+    RepairThreshold: Int32; // e.g., repair every 10 trips
+    TripsSinceRepair: Int32;
+
+    // Logic Tracking
+    TotalEssence: Int32; // Tracks essence count for the crafting loop
+    LowEnergyThreshold: Int32; // e.g., 40% run energy
+
+    // Statistics & State
+    State: EAstralState;
+    StartXP: Int32;
+    RunesCrafted: Int32;
+    Actions: Int32;
+    MaxActions: Int32;
+    MaxTime: Int64;
+
+    // Internal Flags
+    IsCrafting: Boolean;
+    IsBanking: Boolean;
+  end;
+
+var
+  AstralCrafter: TAstralCrafter;
+  Form: TScriptForm;
+
+const
+  ALTAR_TILE: TPoint = [4784,34974];
+  BANK_TILE: TPoint = [4556,34754];
+
+// 1. Initialize Pouch State
+// Call this in TAstralCrafter.Init
+procedure TAstralCrafter.InitPouches;
+begin
+  // Reset array
+  Self.PouchOrder := [];
+
+  // Check inventory for pouches
+  Self.HasColossalPouch := Inventory.ContainsItem('Colossal pouch');
+  Self.HasGiantPouch := Inventory.ContainsItem('Giant pouch');
+  Self.HasLargePouch := Inventory.ContainsItem('Large pouch');
+  Self.HasMediumPouch := Inventory.ContainsItem('Medium pouch');
+  Self.HasSmallPouch := Inventory.ContainsItem('Small pouch');
+
+  // Build the priority order (Largest first is usually best)
+  if Self.HasColossalPouch then Self.PouchOrder += 'Colossal pouch';
+  if Self.HasGiantPouch then Self.PouchOrder += 'Giant pouch';
+  if Self.HasLargePouch then Self.PouchOrder += 'Large pouch';
+  if Self.HasMediumPouch then Self.PouchOrder += 'Medium pouch';
+  if Self.HasSmallPouch then Self.PouchOrder += 'Small pouch';
+
+  // Initialize capacity array to match the order
+  // This will store how many essence are currently INSIDE each pouch
+  SetLength(Self.PouchCapacity, Length(Self.PouchOrder));
+end;
+
+// 3. Fill Pouches (Bank Logic)
+// Returns True if we successfully filled something or attempted to
+function TAstralCrafter.FillPouches: Boolean;
+var
+  i, StartInvCount, EndInvCount, EssenceAdded: Int32;
+  Pouch: TRSItem;
+  PouchFull: Boolean;
+begin
+  if not Inventory.ContainsItem(Self.Essence) then Exit(False);
+
+  // Iterate through pouches by Index so we can track capacity in PouchCapacity[i]
+  for i := 0 to High(Self.PouchOrder) do
+  begin
+    Pouch := Self.PouchOrder[i];
+    PouchFull := False;
+
+    // Loop to fill THIS specific pouch until full or out of essence
+    repeat
+      // Check if we have essence to fill
+      if Inventory.CountItem(Self.Essence) = 0 then
+      begin
+        // If out of essence, we return True to tell the state machine to withdraw more
+        Exit(True);
+      end;
+
+      StartInvCount := Inventory.CountItem(Self.Essence);
+
+      // Interact 'Fill'
+      if Inventory.Items.Interact(Pouch, 'Fill') then
+      begin
+        // Wait for inventory count to change (indicating success)
+        WaitUntil(Inventory.CountItem(Self.Essence) < StartInvCount, 200, 1500);
+
+        EndInvCount := Inventory.CountItem(Self.Essence);
+        EssenceAdded := StartInvCount - EndInvCount;
+
+        // Update Logic:
+        Self.TotalEssence += EssenceAdded; // Track grand total
+        Self.PouchCapacity[i] += EssenceAdded; // Track specific pouch
+
+        // Logic: If we had essence left over (EndInvCount > 0) after filling,
+        // it means the pouch hit its limit.
+        if EndInvCount > 0 then
+          PouchFull := True;
+      end;
+    until PouchFull;
+  end;
+
+  // If we loop through ALL pouches and they are all full (loop finishes),
+  // we mark global flag as true.
+  Self.PouchesFilled := True;
+  Result := True;
+end;
+
+function TAstralCrafter.EmptyPouches: Boolean;
+var
+  i, StartInvCount, EndInvCount, EssenceRemoved: Int32;
+  Pouch: TRSItem;
+  PouchEmpty: Boolean;
+begin
+  // Iterate through pouches to empty them
+  for i := 0 to High(Self.PouchOrder) do
+  begin
+    Pouch := Self.PouchOrder[i];
+    PouchEmpty := False;
+
+    repeat
+      // Logic: If inventory is FULL (28), we can't empty more.
+      // We must craft first.
+      if Inventory.IsFull then
+        Exit(True);
+
+      StartInvCount := Inventory.CountItem(Self.Essence);
+
+      // Interact 'Empty'
+      if Inventory.Items.Interact(Pouch, 'Empty') then
+      begin
+        // Wait for essence to appear
+        WaitUntil(Inventory.CountItem(Self.Essence) > StartInvCount, 200, 1500);
+
+        EndInvCount := Inventory.CountItem(Self.Essence);
+        EssenceRemoved := EndInvCount - StartInvCount;
+
+        // Logic: If we gained essence, we are emptying.
+        // If we didn't gain essence (and inventory wasn't full), pouch is likely empty.
+        if EssenceRemoved = 0 then
+          PouchEmpty := True;
+      end;
+    until PouchEmpty;
+  end;
+
+  // If we get here, all pouches are empty
+  Self.PouchesFilled := False;
+  Result := True;
+end;
+
+function TAstralCrafter.CheckRepairNeeded: Boolean;
+begin
+  //Pouch fixing logic
+  //TBC - is there a better way? Do I have to track messages?
+  //Will it fixed every loop if the message is still there?
+  if Chat.ContainsMessage('Your pouch has decayed through use') then
+    Exit(True);
+end;
+
+function TAstralCrafter.GetState: EAstralState;
+begin
+  // 1. Critical Checks
+  if not RSClient.IsLoggedIn then Exit(LOGIN);
+  if Chat.LeveledUp then Exit(LEVELED_UP);
+
+  // 2. Location: AT THE ALTAR
+  // We use a small radius (e.g., 20 tiles) to confirm we are at the altar area
+  if Map.Walker.InRange(Self.AltarPoint, 20) then
+  begin
+    // Priority A: If we have essence, CRAFT IT!
+    if Inventory.ContainsItem(Self.Essence) then
+      Exit(CRAFT_RUNES);
+
+    // Priority B: If inventory is empty, check pouches
+    if Self.PouchesFilled then
+      Exit(EMPTY_POUCHES);
+
+    // Priority C: Empty inventory & Empty pouches -> Go home
+    // We use Teleport for speed
+    Exit(TELEPORT_MOONCLAN);
+  end;
+
+  // 3. Location: AT THE BANK
+  // We check if we are near the bank booth
+  if Map.Walker.InRange(Self.BankPoint, 20) then
+  begin
+    // Priority A: Repair Pouches (Maintenance)
+    // If we have exceeded our trip threshold, repair immediately
+    if Self.TripsSinceRepair >= Self.RepairThreshold then
+      Exit(CAST_NPC_CONTACT);
+
+    // Priority B: Handle Bank Interface
+    if Bank.IsOpen then
+    begin
+      // 1. Stamina Logic
+      // If we have a potion in inventory, drink it
+      if Inventory.ContainsItem(Self.StaminaPotion) then
+        Exit(DRINK_STAMINA);
+
+      // If we have an empty vial (from drinking), deposit it
+      if Inventory.ContainsItem('Vial') then
+        Exit(DEPOSIT_VIAL);
+
+      // If energy is low and we DON'T have a potion, withdraw one
+      if (Minimap.GetRunEnergy < Self.LowEnergyThreshold) and
+         (not Minimap.HasStamina) then
+         Exit(WITHDRAW_STAMINA);
+
+      // 2. Loot/Rune Logic
+      // If we have crafted runes, deposit them to clear space
+      if Inventory.ContainsItem(Self.Rune) then
+        Exit(DEPOSIT_LOOT);
+
+      // 3. Pouch Filling Logic
+      // If pouches are not marked as full, try to fill them
+      // (This requires having essence in inventory first)
+      if (not Self.PouchesFilled) and Inventory.ContainsItem(Self.Essence) then
+        Exit(FILL_POUCHES);
+
+      // 4. Essence Withdrawal Logic
+      // If inventory is not full of essence, withdraw more
+      // We check if count < 20 to account for potentially having a few left over
+      if Inventory.CountItem(Self.Essence) < 20 then
+        Exit(WITHDRAW_ESSENCE);
+
+      // 5. Ready to leave?
+      // If pouches are full (or we don't have them) AND inventory is full of essence
+      if Inventory.IsFull and (Self.PouchesFilled or (not Self.HasSmallPouch)) then
+        Exit(WALK_TO_ALTAR);
+    end;
+
+    // Fallback: If bank is NOT open but we are at the bank tile
+    // We probably need to open it to do any of the above checks
+    Exit(OPEN_BANK);
+  end;
+
+  // 4. Transit Logic (Not at Bank, Not at Altar)
+  // If we have essence, we are likely heading to the altar
+  if Inventory.ContainsItem(Self.Essence) then
+    Exit(WALK_TO_ALTAR);
+
+  // If we are empty, we are heading back to bank (Walking fallback if Teleport failed)
+  Exit(WALK_TO_BANK);
+end;
+
+procedure TAstralCrafter.Init;
+begin
+  // 1. Basic WaspLib Setup
+  RSClient.EnableRealInput; // Ensure we can interact
+  Map.Setup([ERSChunk.LUNAR_ISLE]); // Load the Lunar Isle map chunk
+
+  // 2. Define Locations (TPoints)
+  // Coordinates should be verified with Map Debugger, but these are standard for Lunar Isle
+  Self.BankPoint := [10996, 12345]; // Placeholder: Replace with actual Lunar Bank tile
+  Self.AltarPoint := [12345, 67890]; // Placeholder: Replace with actual Astral Altar tile
+
+  // 3. Define Items
+  Self.Essence := 'Pure essence';
+  Self.Rune := 'Astral rune';
+  Self.StaminaPotion := 'Stamina potion(1)'; // Or (4), logic will handle it
+
+  // 4. Object Setup (Using ObjectsJSON as requested)
+  // "Bank booth" or "Lunar Chest" depending on what is on Lunar Isle
+  // Using a radius of 1 or higher to find the closest valid object
+  Self.BankObject := TRSObject.Create(ObjectsJSON.GetByName('Bank booth', 1).Item[0]);
+
+  // "Altar" for the Astral Altar
+  Self.AltarObject := TRSObject.Create(ObjectsJSON.GetByName('Altar', 1).Item[0]);
+
+  // 5. Pouch Initialization (The function we wrote previously)
+  Self.InitPouches();
+
+  // 6. Logic Variables
+  Self.RepairThreshold := 10; // Repair every 10 trips (adjust as needed)
+  Self.TripsSinceRepair := 0;
+  Self.LowEnergyThreshold := 40; // Drink stamina if below 40%
+  Self.State := EAstralState.LOGIN; // Initial state
+
+  // 7. Stats
+  Self.StartXP := XPBar.Read();
+  Self.RunesCrafted := 0;
+  Self.Actions := 0;
+
+  // 8. Antiban Setup
+  Antiban.Skills := [ERSSkill.RUNECRAFTING, ERSSkill.MAGIC]; // Skills to hover
+  // Add specific tasks if desired:
+  // Antiban.AddTask(ONE_MINUTE * 5, @Antiban.RandomRotate);
+
+  WriteLn('Astral Crafter Initialized!');
+  WriteLn('Pouches Detected: ', Self.PouchOrder);
+end;
+
+// Add this procedure to your script before the final 'begin'
+
+// 5. The Main Loop
+procedure TAstralCrafter.Run;
+begin
+  // 1. Setup
+  Self.Init();
+
+  // 2. Main Loop
+  repeat
+    // A. Update State
+    Self.State := Self.GetState();
+
+    // Optional: Debug State (Helpful for tracking)
+    // WriteLn('Current State: ', Self.State);
+
+    // B. Execute State
+    case Self.State of
+      // --- Safety ---
+      EAstralState.LOGIN: Login.DoLogin();
+      EAstralState.LEVELED_UP: Chat.HandleLevelUp();
+      EAstralState.HANDLE_ANTIBAN: Antiban.DoAntiban(); // Explicit state if needed
+
+      // --- Navigation ---
+      EAstralState.WALK_TO_ALTAR: Map.Walker.WebWalk(Self.AltarPoint);
+      EAstralState.WALK_TO_BANK:  Map.Walker.WebWalk(Self.BankPoint);
+
+      EAstralState.TELEPORT_MOONCLAN:
+      begin
+        // Open Magic -> Cast Moonclan Teleport
+        if Magic.CastSpell(ERSSpell.MOONCLAN_TELEPORT) then
+        begin
+           Wait(3000, 4000); // Wait for teleport animation
+           // Check if we arrived?
+        end;
+      end;
+
+      // --- Banking Phase ---
+      EAstralState.OPEN_BANK:
+      begin
+        // Attempt to open bank
+        if Self.BankObject.Interact(['Bank']) then
+          Bank.WaitOpen();
+      end;
+
+      EAstralState.DEPOSIT_LOOT:     Bank.DepositAll(Self.Rune);
+      EAstralState.DEPOSIT_VIAL:     Bank.DepositAll('Vial');
+
+      EAstralState.WITHDRAW_STAMINA:
+      begin
+         // Withdraw 1 dose. If failed, maybe try 4 dose?
+         if not Bank.Withdraw(TRSBankItem.Construct(Self.StaminaPotion, 1)) then
+           WriteLn('Warning: Out of Stamina Potions?');
+      end;
+
+      EAstralState.DRINK_STAMINA:
+      begin
+         Inventory.Items.Interact(Self.StaminaPotion, 'Drink');
+         Wait(600, 900);
+      end;
+
+      EAstralState.WITHDRAW_ESSENCE:
+      begin
+         // Withdraw All-but-one? Or specific amount?
+         // Usually withdraw All for RC
+         Bank.Withdraw(TRSBankItem.Construct(Self.Essence, -1)); // -1 = All
+      end;
+
+      EAstralState.FILL_POUCHES:     Self.FillPouches();
+
+      // --- Repair Phase ---
+      EAstralState.CAST_NPC_CONTACT:
+      begin
+         // Call the repair helper we designed
+         // Self.HandleNPCContact();
+         // Reset tracker
+         Self.TripsSinceRepair := 0;
+      end;
+
+      // --- Crafting Phase ---
+      EAstralState.CRAFT_RUNES:
+      begin
+        if Self.AltarObject.Interact(['Craft-rune']) then
+        begin
+           if XPBar.WaitXP(5000) then
+           begin
+             Self.RunesCrafted += 28; // Estimate
+             Self.TripsSinceRepair += 1; // Increment trip count here or at bank?
+             Wait(600, 1000);
+           end;
+        end;
+      end;
+
+      EAstralState.EMPTY_POUCHES:    Self.EmptyPouches();
+
+      // --- Termination ---
+      EAstralState.END_SCRIPT: Break;
+    end;
+
+    // C. General Maintenance
+    // Always do a little antiban every loop
+    Antiban.DoAntiban();
+
+    // Small wait to prevent CPU/Logic spam
+    Wait(50, 100);
+
+  until False;
+
+  WriteLn('Script Finished. Runes Crafted: ', Self.RunesCrafted);
+end;
+
+begin
+  AstralCrafter.Run();
+end;
